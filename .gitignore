@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+traytrace.db
+server.log
+.venv/
