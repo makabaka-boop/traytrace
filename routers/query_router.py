@@ -8,13 +8,19 @@ from sqlalchemy.orm import Session
 from database import get_db
 from deps import get_current_user
 from models import (
+    Alert,
+    AlertStatus,
     AnomalyRecord,
     AnomalyType,
     Batch,
     BatchStatus,
     CleaningLine,
+    DisposalAction,
+    DisposalRecord,
     Inspection,
     PlateType,
+    ReinspectionRecord,
+    ReinspectionResult,
     Team,
     User,
 )
@@ -131,7 +137,12 @@ def pending_inspection_list(
     current_user: User = Depends(get_current_user),
 ):
     q = db.query(Batch).filter(
-        Batch.status.in_([BatchStatus.pending_inspection, BatchStatus.anomaly_hold])
+        Batch.status.in_([
+            BatchStatus.pending_inspection,
+            BatchStatus.anomaly_hold,
+            BatchStatus.disposed,
+            BatchStatus.reinspection_pending,
+        ])
     ).order_by(Batch.submitted_at.asc())
     batches = q.all()
     items = []
@@ -156,7 +167,14 @@ def cleaning_line_pass_rate(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    inspected_statuses = [BatchStatus.releasable, BatchStatus.anomaly_hold, BatchStatus.suspended]
+    inspected_statuses = [
+        BatchStatus.releasable,
+        BatchStatus.anomaly_hold,
+        BatchStatus.suspended,
+        BatchStatus.scrapped,
+        BatchStatus.disposed,
+        BatchStatus.reinspection_pending,
+    ]
 
     q = db.query(
         CleaningLine.id.label("cleaning_line_id"),
@@ -246,3 +264,139 @@ def plate_type_anomaly_distribution(
             "anomaly_types": anomaly_map.get(pt_id, {}),
         })
     return PlateTypeAnomalyDistributionResponse(distribution=distribution)
+
+
+@router.get("/statistics/disposal-distribution", summary="处置动作分布统计")
+def disposal_distribution(
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    q = db.query(
+        DisposalRecord.action_type,
+        func.count(DisposalRecord.id).label("count"),
+    )
+    if start_date:
+        q = q.filter(DisposalRecord.disposed_at >= start_date)
+    if end_date:
+        q = q.filter(DisposalRecord.disposed_at <= end_date)
+    q = q.group_by(DisposalRecord.action_type)
+    rows = q.all()
+    total = sum(r.count for r in rows)
+    distribution = {}
+    for r in rows:
+        action = r.action_type.value if isinstance(r.action_type, DisposalAction) else r.action_type
+        distribution[action] = int(r.count)
+    return {"total_disposals": total, "distribution": distribution}
+
+
+@router.get("/statistics/reinspection-pass-rate", summary="复检通过率统计")
+def reinspection_pass_rate(
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    q = db.query(
+        func.count(ReinspectionRecord.id).label("total"),
+        func.sum(case((ReinspectionRecord.result == ReinspectionResult.passed, 1), else_=0)).label("passed"),
+    )
+    if start_date:
+        q = q.filter(ReinspectionRecord.reinspection_time >= start_date)
+    if end_date:
+        q = q.filter(ReinspectionRecord.reinspection_time <= end_date)
+    row = q.first()
+    total = row.total or 0
+    passed = row.passed or 0
+    rate = passed / total if total > 0 else 0.0
+    return {
+        "total_reinspections": total,
+        "passed_reinspections": passed,
+        "pass_rate": round(rate, 4),
+    }
+
+
+@router.get("/statistics/alert-summary", summary="提醒汇总统计（按班组和类型）")
+def alert_summary(
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    q = db.query(
+        Alert.team_id,
+        Team.name.label("team_name"),
+        Alert.status,
+        Alert.anomaly_type,
+        func.count(Alert.id).label("count"),
+    ).join(Team, Team.id == Alert.team_id)
+
+    if start_date:
+        q = q.filter(Alert.created_at >= start_date)
+    if end_date:
+        q = q.filter(Alert.created_at <= end_date)
+
+    q = q.group_by(Alert.team_id, Alert.status, Alert.anomaly_type)
+    rows = q.all()
+
+    by_team = {}
+    for r in rows:
+        tid = r.team_id
+        if tid not in by_team:
+            by_team[tid] = {"team_id": tid, "team_name": r.team_name, "alerts": {}}
+        status_key = r.status.value
+        atype_key = r.anomaly_type.value
+        by_team[tid]["alerts"].setdefault(status_key, {})[atype_key] = int(r.count)
+
+    total_pending = db.query(func.count(Alert.id)).filter(Alert.status == AlertStatus.pending).scalar() or 0
+    total_acknowledged = db.query(func.count(Alert.id)).filter(Alert.status == AlertStatus.acknowledged).scalar() or 0
+    total_resolved = db.query(func.count(Alert.id)).filter(Alert.status == AlertStatus.resolved).scalar() or 0
+
+    return {
+        "total_pending": total_pending,
+        "total_acknowledged": total_acknowledged,
+        "total_resolved": total_resolved,
+        "by_team": list(by_team.values()),
+    }
+
+
+@router.get("/statistics/team-disposal-summary", summary="各班组处置效率统计")
+def team_disposal_summary(
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    q = db.query(
+        Team.id.label("team_id"),
+        Team.name.label("team_name"),
+        func.count(distinct(Batch.id)).label("total_batches"),
+        func.count(distinct(case((DisposalRecord.id != None, Batch.id), else_=None))).label("disposed_batches"),
+        func.count(distinct(case((ReinspectionRecord.id != None, Batch.id), else_=None))).label("reinspected_batches"),
+        func.count(distinct(case((Batch.status == BatchStatus.releasable, Batch.id), else_=None))).label("released_batches"),
+        func.count(distinct(case((Batch.status == BatchStatus.scrapped, Batch.id), else_=None))).label("scrapped_batches"),
+    ).join(Batch, Batch.team_id == Team.id) \
+     .outerjoin(DisposalRecord, DisposalRecord.batch_id == Batch.id) \
+     .outerjoin(ReinspectionRecord, ReinspectionRecord.batch_id == Batch.id)
+
+    if start_date:
+        q = q.filter(Batch.created_at >= start_date)
+    if end_date:
+        q = q.filter(Batch.created_at <= end_date)
+
+    q = q.group_by(Team.id).order_by(Team.id)
+    rows = q.all()
+    result = []
+    for r in rows:
+        total = r.total_batches or 0
+        result.append({
+            "team_id": r.team_id,
+            "team_name": r.team_name,
+            "total_batches": total,
+            "disposed_batches": r.disposed_batches or 0,
+            "reinspected_batches": r.reinspected_batches or 0,
+            "released_batches": r.released_batches or 0,
+            "scrapped_batches": r.scrapped_batches or 0,
+        })
+    return {"teams": result}

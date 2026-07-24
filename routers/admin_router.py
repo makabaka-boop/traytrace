@@ -1,9 +1,15 @@
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from database import get_db
 from deps import require_admin
 from models import (
+    Alert,
+    AlertStatus,
+    AnomalyType,
     BatchNumberRule,
     CleaningLine,
     PlateType,
@@ -296,3 +302,61 @@ def update_batch_rule(
     db.commit()
     db.refresh(obj)
     return obj
+
+
+@router.get("/alerts", summary="查询全部提醒（管理员可按班组/问题类型/状态/日期筛选）")
+def list_all_alerts(
+    team_id: Optional[int] = None,
+    status_filter: Optional[AlertStatus] = Query(None, alias="status"),
+    anomaly_type: Optional[AnomalyType] = None,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    q = db.query(Alert)
+    if team_id:
+        q = q.filter(Alert.team_id == team_id)
+    if status_filter:
+        q = q.filter(Alert.status == status_filter)
+    if anomaly_type:
+        q = q.filter(Alert.anomaly_type == anomaly_type)
+    if start_date:
+        q = q.filter(Alert.created_at >= start_date)
+    if end_date:
+        q = q.filter(Alert.created_at <= end_date)
+    total = q.count()
+    alerts = q.order_by(Alert.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    items = []
+    for a in alerts:
+        items.append({
+            "id": a.id,
+            "batch_id": a.batch_id,
+            "batch_number": a.batch.batch_number if a.batch else None,
+            "anomaly_type": a.anomaly_type.value,
+            "team_id": a.team_id,
+            "team_name": a.team.name if a.team else None,
+            "message": a.message,
+            "status": a.status.value,
+            "created_at": a.created_at,
+            "acknowledged_at": a.acknowledged_at,
+            "resolved_at": a.resolved_at,
+        })
+    return {"total": total, "items": items, "page": page, "page_size": page_size}
+
+
+@router.put("/alerts/{alert_id}/resolve", summary="管理员手动解决提醒")
+def resolve_alert(
+    alert_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    alert = db.query(Alert).filter(Alert.id == alert_id).first()
+    if not alert:
+        raise HTTPException(status_code=404, detail="提醒不存在")
+    alert.status = AlertStatus.resolved
+    alert.resolved_at = datetime.utcnow()
+    db.commit()
+    return {"id": alert.id, "status": alert.status.value}

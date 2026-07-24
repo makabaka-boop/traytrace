@@ -3,7 +3,15 @@ from typing import List, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from models import BatchStatus, CleanlinessResult, UserRole, AnomalyType
+from models import (
+    AlertStatus,
+    AnomalyType,
+    BatchStatus,
+    CleanlinessResult,
+    DisposalAction,
+    ReinspectionResult,
+    UserRole,
+)
 
 
 class Token(BaseModel):
@@ -188,6 +196,78 @@ class AnomalyRecordResponse(BaseModel):
         from_attributes = True
 
 
+class DisposalSubmitRequest(BaseModel):
+    action_type: DisposalAction
+    team_confirmed: bool = False
+    description: Optional[str] = Field(None, max_length=1000)
+
+
+class DisposalRecordResponse(BaseModel):
+    id: int
+    batch_id: int
+    action_type: DisposalAction
+    team_confirmed: bool
+    description: Optional[str]
+    disposed_by: int
+    disposer_name: Optional[str] = None
+    disposed_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ReinspectionSubmitRequest(BaseModel):
+    result: ReinspectionResult
+    inspection_quantity: int = Field(..., gt=0)
+    cleanliness_result: Optional[CleanlinessResult] = None
+    damage_review: Optional[int] = Field(None, ge=0)
+    opinion: Optional[str] = Field(None, max_length=1000)
+
+
+class ReinspectionRecordResponse(BaseModel):
+    id: int
+    batch_id: int
+    inspector_id: int
+    inspector_name: Optional[str] = None
+    result: ReinspectionResult
+    cleanliness_result: Optional[CleanlinessResult]
+    damage_review: Optional[int]
+    inspection_quantity: int
+    opinion: Optional[str]
+    reinspection_time: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class AlertResponse(BaseModel):
+    id: int
+    batch_id: int
+    batch_number: Optional[str] = None
+    anomaly_type: AnomalyType
+    team_id: int
+    team_name: Optional[str] = None
+    message: str
+    status: AlertStatus
+    created_at: datetime
+    acknowledged_at: Optional[datetime]
+    resolved_at: Optional[datetime]
+
+    class Config:
+        from_attributes = True
+
+
+class AlertListResponse(BaseModel):
+    total: int
+    items: List[AlertResponse]
+    page: int
+    page_size: int
+
+
+class AlertAckRequest(BaseModel):
+    pass
+
+
 class BatchResponse(BaseModel):
     id: int
     batch_number: str
@@ -211,6 +291,9 @@ class BatchResponse(BaseModel):
     updated_at: datetime
     inspection: Optional[InspectionResponse] = None
     anomalies: List[AnomalyRecordResponse] = []
+    disposals: List[DisposalRecordResponse] = []
+    reinspections: List[ReinspectionRecordResponse] = []
+    alert_count: int = 0
 
     class Config:
         from_attributes = True

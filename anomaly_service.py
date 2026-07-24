@@ -4,13 +4,27 @@ from typing import List
 from sqlalchemy.orm import Session
 
 from models import (
+    Alert,
+    AlertStatus,
     AnomalyRecord,
     AnomalyType,
     Batch,
     BatchStatus,
+    CleanlinessResult,
+    DisposalRecord,
     Inspection,
+    ReinspectionRecord,
     SystemConfig,
 )
+
+ANOMALY_MESSAGES = {
+    AnomalyType.disinfection_insufficient: "消毒时长不足，请尽快处置",
+    AnomalyType.damage_ratio_high: "破损比例超标，请核实并处置",
+    AnomalyType.inspection_missing: "批次待抽检超时，请提醒抽检员处理",
+    AnomalyType.plate_type_concentrated: "同类型餐盘异常集中，请注意",
+    AnomalyType.team_timeout: "班组处理超时，请尽快完成处置",
+    AnomalyType.inspection_unqualified: "抽检不合格，请处置后复检",
+}
 
 
 def get_config_value(db: Session, key: str, default: str) -> str:
@@ -58,6 +72,37 @@ def get_concentrated_anomaly_window_hours(db: Session) -> float:
         return 24.0
 
 
+def _create_alert_if_needed(db: Session, batch: Batch, anomaly_type: AnomalyType, description: str):
+    existing = db.query(Alert).filter(
+        Alert.batch_id == batch.id,
+        Alert.anomaly_type == anomaly_type,
+        Alert.status != AlertStatus.resolved,
+    ).first()
+    if existing:
+        return
+    alert = Alert(
+        batch_id=batch.id,
+        anomaly_type=anomaly_type,
+        team_id=batch.team_id,
+        message=ANOMALY_MESSAGES.get(anomaly_type, description),
+        status=AlertStatus.pending,
+    )
+    db.add(alert)
+
+
+def _resolve_alerts_for_batch(db: Session, batch_id: int, anomaly_type: AnomalyType = None):
+    q = db.query(Alert).filter(
+        Alert.batch_id == batch_id,
+        Alert.status != AlertStatus.resolved,
+    )
+    if anomaly_type:
+        q = q.filter(Alert.anomaly_type == anomaly_type)
+    alerts = q.all()
+    for a in alerts:
+        a.status = AlertStatus.resolved
+        a.resolved_at = datetime.utcnow()
+
+
 def detect_anomalies(db: Session, batch: Batch) -> List[AnomalyRecord]:
     anomalies: List[AnomalyRecord] = []
     existing_types = {a.anomaly_type for a in batch.anomalies if not a.resolved}
@@ -67,10 +112,11 @@ def detect_anomalies(db: Session, batch: Batch) -> List[AnomalyRecord]:
         min_duration = get_min_disinfection_minutes(db)
         if duration < min_duration:
             if AnomalyType.disinfection_insufficient not in existing_types:
+                desc = f"消毒时长{duration:.1f}分钟，低于最低要求{min_duration}分钟"
                 anomalies.append(AnomalyRecord(
                     batch_id=batch.id,
                     anomaly_type=AnomalyType.disinfection_insufficient,
-                    description=f"消毒时长{duration:.1f}分钟，低于最低要求{min_duration}分钟",
+                    description=desc,
                 ))
 
     if batch.quantity > 0 and batch.damaged_quantity > 0:
@@ -78,25 +124,28 @@ def detect_anomalies(db: Session, batch: Batch) -> List[AnomalyRecord]:
         threshold = get_damage_ratio_threshold(db)
         if ratio > threshold:
             if AnomalyType.damage_ratio_high not in existing_types:
+                desc = f"破损比例{ratio:.2%}，高于阈值{threshold:.2%}"
                 anomalies.append(AnomalyRecord(
                     batch_id=batch.id,
                     anomaly_type=AnomalyType.damage_ratio_high,
-                    description=f"破损比例{ratio:.2%}，高于阈值{threshold:.2%}",
+                    description=desc,
                 ))
 
-    if batch.status == BatchStatus.pending_inspection and batch.submitted_at:
-        timeout_hours = get_team_timeout_hours(db)
-        elapsed = (datetime.utcnow() - batch.submitted_at).total_seconds() / 3600.0
-        if elapsed > timeout_hours:
-            if AnomalyType.team_timeout not in existing_types:
-                anomalies.append(AnomalyRecord(
-                    batch_id=batch.id,
-                    anomaly_type=AnomalyType.team_timeout,
-                    description=f"批次提交后{elapsed:.1f}小时未完成抽检，超时阈值{timeout_hours}小时",
-                ))
+    if batch.status in (BatchStatus.pending_inspection, BatchStatus.anomaly_hold):
+        if batch.submitted_at:
+            timeout_hours = get_team_timeout_hours(db)
+            elapsed = (datetime.utcnow() - batch.submitted_at).total_seconds() / 3600.0
+            if elapsed > timeout_hours:
+                if AnomalyType.team_timeout not in existing_types:
+                    desc = f"批次提交后{elapsed:.1f}小时未完成抽检，超时阈值{timeout_hours}小时"
+                    anomalies.append(AnomalyRecord(
+                        batch_id=batch.id,
+                        anomaly_type=AnomalyType.team_timeout,
+                        description=desc,
+                    ))
 
     inspection = batch.inspection
-    if batch.status in (BatchStatus.pending_inspection, BatchStatus.anomaly_hold):
+    if batch.status in (BatchStatus.pending_inspection, BatchStatus.anomaly_hold, BatchStatus.disposed):
         if inspection is None or inspection.cleanliness_result is None:
             if AnomalyType.inspection_missing not in existing_types:
                 anomalies.append(AnomalyRecord(
@@ -104,6 +153,14 @@ def detect_anomalies(db: Session, batch: Batch) -> List[AnomalyRecord]:
                     anomaly_type=AnomalyType.inspection_missing,
                     description="抽检结论缺失",
                 ))
+
+    if inspection and inspection.cleanliness_result == CleanlinessResult.unqualified:
+        if AnomalyType.inspection_unqualified not in existing_types:
+            anomalies.append(AnomalyRecord(
+                batch_id=batch.id,
+                anomaly_type=AnomalyType.inspection_unqualified,
+                description="抽检洁净度结果为不合格",
+            ))
 
     if batch.plate_type_id and batch.submitted_at:
         window_hours = get_concentrated_anomaly_window_hours(db)
@@ -113,7 +170,7 @@ def detect_anomalies(db: Session, batch: Batch) -> List[AnomalyRecord]:
             Batch.plate_type_id == batch.plate_type_id,
             Batch.id != batch.id,
             Batch.submitted_at >= window_start,
-            Batch.status.in_([BatchStatus.anomaly_hold, BatchStatus.suspended]),
+            Batch.status.in_([BatchStatus.anomaly_hold, BatchStatus.suspended, BatchStatus.disposed]),
         ).count()
         if recent_count + 1 >= threshold_count:
             if AnomalyType.plate_type_concentrated not in existing_types:
@@ -129,20 +186,32 @@ def detect_anomalies(db: Session, batch: Batch) -> List[AnomalyRecord]:
 def apply_anomalies_to_batch(db: Session, batch: Batch) -> Batch:
     new_anomalies = detect_anomalies(db, batch)
     has_critical_anomaly = False
+    critical_types = {
+        AnomalyType.disinfection_insufficient,
+        AnomalyType.damage_ratio_high,
+        AnomalyType.plate_type_concentrated,
+        AnomalyType.inspection_unqualified,
+    }
     for a in new_anomalies:
         db.add(a)
-        if a.anomaly_type in (
-            AnomalyType.disinfection_insufficient,
-            AnomalyType.damage_ratio_high,
-            AnomalyType.plate_type_concentrated,
-        ):
+        db.flush()
+        _create_alert_if_needed(db, batch, a.anomaly_type, a.description or "")
+        if a.anomaly_type in critical_types:
             has_critical_anomaly = True
 
     if new_anomalies and has_critical_anomaly:
-        if batch.status == BatchStatus.pending_inspection:
+        if batch.status in (BatchStatus.pending_inspection, BatchStatus.releasable):
             batch.status = BatchStatus.anomaly_hold
-    elif new_anomalies and batch.status == BatchStatus.pending_inspection:
-        pass
 
     db.flush()
     return batch
+
+
+def resolve_batch_anomalies_and_alerts(db: Session, batch_id: int):
+    records = db.query(AnomalyRecord).filter(
+        AnomalyRecord.batch_id == batch_id,
+        AnomalyRecord.resolved == False,
+    ).all()
+    for r in records:
+        r.resolved = True
+    _resolve_alerts_for_batch(db, batch_id)

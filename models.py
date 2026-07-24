@@ -28,14 +28,35 @@ class BatchStatus(str, enum.Enum):
     cleaning = "cleaning"
     pending_inspection = "pending_inspection"
     anomaly_hold = "anomaly_hold"
+    disposed = "disposed"
+    reinspection_pending = "reinspection_pending"
     releasable = "releasable"
     suspended = "suspended"
+    scrapped = "scrapped"
 
 
 class CleanlinessResult(str, enum.Enum):
     qualified = "qualified"
     unqualified = "unqualified"
     minor_issue = "minor_issue"
+
+
+class DisposalAction(str, enum.Enum):
+    re_wash = "re_wash"
+    re_disinfect = "re_disinfect"
+    scrap = "scrap"
+    confirm = "confirm"
+
+
+class AlertStatus(str, enum.Enum):
+    pending = "pending"
+    acknowledged = "acknowledged"
+    resolved = "resolved"
+
+
+class ReinspectionResult(str, enum.Enum):
+    passed = "passed"
+    failed = "failed"
 
 
 class User(Base):
@@ -130,6 +151,9 @@ class Batch(Base):
     submitter = relationship("User", foreign_keys=[submitted_by])
     inspection = relationship("Inspection", back_populates="batch", uselist=False)
     anomalies = relationship("AnomalyRecord", back_populates="batch")
+    disposals = relationship("DisposalRecord", back_populates="batch")
+    reinspections = relationship("ReinspectionRecord", back_populates="batch")
+    alerts = relationship("Alert", back_populates="batch")
 
 
 class Inspection(Base):
@@ -156,6 +180,7 @@ class AnomalyType(str, enum.Enum):
     inspection_missing = "inspection_missing"
     plate_type_concentrated = "plate_type_concentrated"
     team_timeout = "team_timeout"
+    inspection_unqualified = "inspection_unqualified"
 
 
 class AnomalyRecord(Base):
@@ -169,3 +194,52 @@ class AnomalyRecord(Base):
     resolved = Column(Boolean, default=False)
 
     batch = relationship("Batch", back_populates="anomalies")
+
+
+class DisposalRecord(Base):
+    __tablename__ = "disposal_records"
+
+    id = Column(Integer, primary_key=True, index=True)
+    batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False)
+    action_type = Column(Enum(DisposalAction), nullable=False)
+    team_confirmed = Column(Boolean, default=False)
+    description = Column(Text, nullable=True)
+    disposed_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    disposed_at = Column(DateTime, default=datetime.utcnow)
+
+    batch = relationship("Batch", back_populates="disposals")
+    disposer = relationship("User", foreign_keys=[disposed_by])
+
+
+class ReinspectionRecord(Base):
+    __tablename__ = "reinspection_records"
+
+    id = Column(Integer, primary_key=True, index=True)
+    batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False)
+    inspector_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    result = Column(Enum(ReinspectionResult), nullable=False)
+    cleanliness_result = Column(Enum(CleanlinessResult), nullable=True)
+    damage_review = Column(Integer, nullable=True)
+    inspection_quantity = Column(Integer, nullable=False, default=0)
+    opinion = Column(Text, nullable=True)
+    reinspection_time = Column(DateTime, default=datetime.utcnow)
+
+    batch = relationship("Batch", back_populates="reinspections")
+    inspector = relationship("User", foreign_keys=[inspector_id])
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False)
+    anomaly_type = Column(Enum(AnomalyType), nullable=False)
+    team_id = Column(Integer, ForeignKey("teams.id"), nullable=False)
+    message = Column(Text, nullable=False)
+    status = Column(Enum(AlertStatus), default=AlertStatus.pending, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    acknowledged_at = Column(DateTime, nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+
+    batch = relationship("Batch", back_populates="alerts")
+    team = relationship("Team")

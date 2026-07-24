@@ -8,9 +8,14 @@ from anomaly_service import apply_anomalies_to_batch
 from database import get_db
 from deps import get_current_user, require_kitchen
 from models import (
+    Alert,
+    AlertStatus,
+    AnomalyType,
     Batch,
     BatchStatus,
     CleaningLine,
+    DisposalAction,
+    DisposalRecord,
     PlateType,
     Team,
     User,
@@ -20,6 +25,8 @@ from schemas import (
     BatchCreate,
     BatchResponse,
     BatchSubmitRequest,
+    DisposalSubmitRequest,
+    DisposalRecordResponse,
 )
 
 router = APIRouter(prefix="/api/kitchen", tags=["后厨人员接口"])
@@ -68,6 +75,36 @@ def batch_to_response(db: Session, batch: Batch) -> dict:
             "resolved": a.resolved,
         })
 
+    disposals_resp = []
+    for d in batch.disposals:
+        disposals_resp.append({
+            "id": d.id,
+            "batch_id": d.batch_id,
+            "action_type": d.action_type.value if isinstance(d.action_type, DisposalAction) else d.action_type,
+            "team_confirmed": d.team_confirmed,
+            "description": d.description,
+            "disposed_by": d.disposed_by,
+            "disposer_name": d.disposer.real_name if d.disposer else None,
+            "disposed_at": d.disposed_at,
+        })
+
+    reinspections_resp = []
+    for r in batch.reinspections:
+        reinspections_resp.append({
+            "id": r.id,
+            "batch_id": r.batch_id,
+            "inspector_id": r.inspector_id,
+            "inspector_name": r.inspector.real_name if r.inspector else None,
+            "result": r.result.value,
+            "cleanliness_result": r.cleanliness_result.value if r.cleanliness_result else None,
+            "damage_review": r.damage_review,
+            "inspection_quantity": r.inspection_quantity,
+            "opinion": r.opinion,
+            "reinspection_time": r.reinspection_time,
+        })
+
+    alert_count = sum(1 for a in batch.alerts if a.status != AlertStatus.resolved)
+
     return {
         "id": batch.id,
         "batch_number": batch.batch_number,
@@ -91,6 +128,9 @@ def batch_to_response(db: Session, batch: Batch) -> dict:
         "updated_at": batch.updated_at,
         "inspection": inspection_resp,
         "anomalies": anomalies_resp,
+        "disposals": disposals_resp,
+        "reinspections": reinspections_resp,
+        "alert_count": alert_count,
     }
 
 
@@ -184,6 +224,110 @@ def submit_batch(
     db.commit()
     db.refresh(batch)
     return batch_to_response(db, batch)
+
+
+@router.post("/batches/{batch_id}/disposals", response_model=BatchResponse, summary="提交异常处置记录")
+def submit_disposal(
+    batch_id: int,
+    data: DisposalSubmitRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_kitchen),
+):
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    _check_team_access(batch, current_user)
+
+    allowed_statuses = {BatchStatus.anomaly_hold, BatchStatus.pending_inspection, BatchStatus.suspended}
+    if batch.status not in allowed_statuses:
+        raise HTTPException(status_code=400, detail=f"当前状态{batch.status.value}不允许处置")
+
+    disposal = DisposalRecord(
+        batch_id=batch_id,
+        action_type=data.action_type,
+        team_confirmed=data.team_confirmed,
+        description=data.description,
+        disposed_by=current_user.id,
+        disposed_at=datetime.utcnow(),
+    )
+    db.add(disposal)
+
+    if data.action_type == DisposalAction.scrap:
+        batch.status = BatchStatus.scrapped
+        from anomaly_service import resolve_batch_anomalies_and_alerts
+        resolve_batch_anomalies_and_alerts(db, batch_id)
+        for a in db.query(Alert).filter(Alert.batch_id == batch_id, Alert.status != AlertStatus.resolved).all():
+            a.status = AlertStatus.resolved
+            a.resolved_at = datetime.utcnow()
+    elif data.action_type in (DisposalAction.re_wash, DisposalAction.re_disinfect, DisposalAction.confirm):
+        batch.status = BatchStatus.disposed
+        for alert in db.query(Alert).filter(
+            Alert.batch_id == batch_id,
+            Alert.status == AlertStatus.pending,
+        ).all():
+            alert.status = AlertStatus.acknowledged
+            alert.acknowledged_at = datetime.utcnow()
+
+    db.commit()
+    db.refresh(batch)
+    return batch_to_response(db, batch)
+
+
+@router.put("/alerts/{alert_id}/acknowledge", summary="确认提醒")
+def acknowledge_alert(
+    alert_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_kitchen),
+):
+    alert = db.query(Alert).filter(Alert.id == alert_id).first()
+    if not alert:
+        raise HTTPException(status_code=404, detail="提醒不存在")
+    if current_user.role != UserRole.admin:
+        if current_user.team_id != alert.team_id:
+            raise HTTPException(status_code=403, detail="无权操作其他班组的提醒")
+    if alert.status == AlertStatus.pending:
+        alert.status = AlertStatus.acknowledged
+        alert.acknowledged_at = datetime.utcnow()
+        db.commit()
+    return {"id": alert.id, "status": alert.status.value}
+
+
+@router.get("/alerts", summary="查询本班组提醒列表")
+def list_my_alerts(
+    status: Optional[AlertStatus] = None,
+    anomaly_type: Optional[AnomalyType] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_kitchen),
+):
+    q = db.query(Alert)
+    if current_user.role != UserRole.admin:
+        if current_user.team_id is None:
+            return {"total": 0, "items": [], "page": page, "page_size": page_size}
+        q = q.filter(Alert.team_id == current_user.team_id)
+    if status:
+        q = q.filter(Alert.status == status)
+    if anomaly_type:
+        q = q.filter(Alert.anomaly_type == anomaly_type)
+    total = q.count()
+    alerts = q.order_by(Alert.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    items = []
+    for a in alerts:
+        items.append({
+            "id": a.id,
+            "batch_id": a.batch_id,
+            "batch_number": a.batch.batch_number if a.batch else None,
+            "anomaly_type": a.anomaly_type.value,
+            "team_id": a.team_id,
+            "team_name": a.team.name if a.team else None,
+            "message": a.message,
+            "status": a.status.value,
+            "created_at": a.created_at,
+            "acknowledged_at": a.acknowledged_at,
+            "resolved_at": a.resolved_at,
+        })
+    return {"total": total, "items": items, "page": page, "page_size": page_size}
 
 
 @router.get("/batches", response_model=list[BatchResponse], summary="查询本班组批次列表")
