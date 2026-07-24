@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 
 from .config import settings
 from .models import (
+    Alert,
+    AlertStatus,
     AnomalySeverity,
     AnomalyType,
     Batch,
@@ -63,6 +65,7 @@ def _add_anomaly(
         existing.description = description
         existing.severity = severity
         existing.detected_at = datetime.utcnow()
+        _ensure_alert(db, batch, existing)
         return existing
     a = BatchAnomaly(
         anomaly_type=atype,
@@ -72,7 +75,33 @@ def _add_anomaly(
     batch.anomalies.append(a)
     db.add(a)
     db.flush()
+    _ensure_alert(db, batch, a)
     return a
+
+
+def _ensure_alert(db: Session, batch: Batch, anomaly: BatchAnomaly) -> None:
+    existing_alert = db.scalars(
+        select(Alert).where(
+            Alert.batch_id == batch.id,
+            Alert.anomaly_type == anomaly.anomaly_type,
+            Alert.status != AlertStatus.resolved,
+        )
+    ).first()
+    if existing_alert is not None:
+        existing_alert.severity = anomaly.severity
+        existing_alert.message = anomaly.description
+        return
+    alert = Alert(
+        batch_id=batch.id,
+        anomaly_id=anomaly.id,
+        anomaly_type=anomaly.anomaly_type,
+        severity=anomaly.severity,
+        status=AlertStatus.pending,
+        assigned_team_id=batch.team_id,
+        message=anomaly.description,
+    )
+    db.add(alert)
+    db.flush()
 
 
 def _has_unresolved(batch: Batch, atype: AnomalyType) -> bool:
@@ -241,10 +270,16 @@ def _batch_has_unresolved(batch: Batch) -> bool:
 
 
 def _resolve_type(db: Session, batch: Batch, atype: AnomalyType) -> None:
+    now = datetime.utcnow()
     for a in batch.anomalies:
         if a.anomaly_type == atype and not a.resolved:
             a.resolved = True
-            a.resolved_at = datetime.utcnow()
+            a.resolved_at = now
+    for al in batch.alerts:
+        if al.anomaly_type == atype and al.status != AlertStatus.resolved:
+            al.status = AlertStatus.resolved
+            al.resolved_at = now
+            al.resolution_note = (al.resolution_note or "") + "[自动解除] 异常已消除"
 
 
 def recompute_status(batch: Batch) -> None:

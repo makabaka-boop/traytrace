@@ -10,13 +10,20 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..deps import get_current_user
 from ..models import (
+    Alert,
+    AlertStatus,
     AnomalySeverity,
     AnomalyType,
     Batch,
     BatchAnomaly,
     BatchStatus,
     CleaningLine,
+    DisposalAction,
+    DisposalRecord,
     DishType,
+    Reinspection,
+    ReinspectionResult,
+    Team,
 )
 from ..rules import run_time_based_checks
 from ..schemas import (
@@ -24,8 +31,11 @@ from ..schemas import (
     AnomalyRankingOut,
     DishTypeAnomalyItem,
     DishTypeAnomalyOut,
+    DisposalStatItem,
+    ExtendedStatsOut,
     LinePassRateItem,
     LinePassRateOut,
+    TeamAlertStatItem,
 )
 
 router = APIRouter(prefix="/api/stats", tags=["统计"], dependencies=[Depends(get_current_user)])
@@ -187,3 +197,61 @@ def dish_type_distribution(
         )
     items.sort(key=lambda x: x.anomaly_batches, reverse=True)
     return DishTypeAnomalyOut(items=items)
+
+
+@router.get("/disposal-reinspection", response_model=ExtendedStatsOut, summary="处置与复检综合统计")
+def disposal_reinspection_stats(
+    start_date: datetime | None = Query(None),
+    end_date: datetime | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    dconds = []
+    aconds = []
+    rconds = []
+    if start_date:
+        dconds.append(DisposalRecord.handled_at >= start_date)
+        aconds.append(Alert.created_at >= start_date)
+        rconds.append(Reinspection.reinspected_at >= start_date)
+    if end_date:
+        dconds.append(DisposalRecord.handled_at <= end_date)
+        aconds.append(Alert.created_at <= end_date)
+        rconds.append(Reinspection.reinspected_at <= end_date)
+
+    disposals = list(db.scalars(select(DisposalRecord).where(and_(*dconds)) if dconds else select(DisposalRecord)))
+    alerts = list(db.scalars(select(Alert).where(and_(*aconds)) if aconds else select(Alert)))
+    reinspections = list(db.scalars(select(Reinspection).where(and_(*rconds)) if rconds else select(Reinspection)))
+
+    disposal_counts: dict[str, int] = defaultdict(int)
+    for d in disposals:
+        disposal_counts[d.action.value] += 1
+
+    team_alert_map: dict[int, dict[str, int]] = defaultdict(lambda: {"pending": 0, "processing": 0, "resolved": 0, "total": 0})
+    team_names: dict[int, str] = {}
+    for a in alerts:
+        t = team_alert_map[a.assigned_team_id]
+        t[a.status.value] += 1
+        t["total"] += 1
+        if a.team:
+            team_names[a.assigned_team_id] = a.team.name
+
+    passed = sum(1 for r in reinspections if r.result == ReinspectionResult.passed)
+    re_rate = round(passed / len(reinspections), 4) if reinspections else 0.0
+
+    return ExtendedStatsOut(
+        disposal_stats=[DisposalStatItem(action=DisposalAction(k), count=v) for k, v in sorted(disposal_counts.items())],
+        team_alert_stats=[
+            TeamAlertStatItem(
+                team_id=tid,
+                team_name=team_names.get(tid, str(tid)),
+                pending=s["pending"],
+                processing=s["processing"],
+                resolved=s["resolved"],
+                total=s["total"],
+            )
+            for tid, s in sorted(team_alert_map.items(), key=lambda x: x[1]["pending"], reverse=True)
+        ],
+        reinspection_pass_rate=re_rate,
+        total_disposals=len(disposals),
+        total_reinspections=len(reinspections),
+        total_alerts=len(alerts),
+    )

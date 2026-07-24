@@ -9,11 +9,15 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..deps import require_inspector
 from ..models import (
+    AlertStatus,
     AnomalySeverity,
     Batch,
     BatchStatus,
     CleaningLine,
+    DisposalRecord,
     DishType,
+    Reinspection,
+    ReinspectionResult,
     Team,
     User,
 )
@@ -24,6 +28,8 @@ from ..schemas import (
     BatchOut,
     PendingInspectionItem,
     PendingInspectionOut,
+    ReinspectionCreate,
+    ReinspectionOut,
 )
 from ..serializers import batch_to_dict
 
@@ -108,6 +114,17 @@ def inspect_batch(
     b.inspect_time = body.inspect_time or datetime.utcnow()
 
     if body.release_decision:
+        if b.disposals and not _has_passing_reinspection(b):
+            raise HTTPException(
+                status_code=400,
+                detail="该批次已有处置记录，必须由抽检员复检通过后才能放行",
+            )
+        unresolved_high = [a for a in b.anomalies if not a.resolved and a.severity == AnomalySeverity.high]
+        if unresolved_high:
+            raise HTTPException(
+                status_code=400,
+                detail="存在未消除的高危异常，需后厨处置后由抽检员复检通过才能放行",
+            )
         b.status = BatchStatus.releasable
     else:
         b.status = BatchStatus.exception_hold
@@ -117,6 +134,84 @@ def inspect_batch(
     db.commit()
     db.refresh(b)
     return batch_to_dict(b)
+
+
+def _has_passing_reinspection(b: Batch) -> bool:
+    if not b.reinspections:
+        return False
+    latest = b.reinspections[-1]
+    return latest.result == ReinspectionResult.passed
+
+
+def _reinspection_to_dict(r: Reinspection) -> dict:
+    return {
+        "id": r.id,
+        "batch_id": r.batch_id,
+        "disposal_id": r.disposal_id,
+        "inspector_id": r.inspector_id,
+        "inspector_name": r.inspector.display_name if r.inspector else None,
+        "result": r.result,
+        "score": r.score,
+        "note": r.note,
+        "reinspected_at": r.reinspected_at,
+        "created_at": r.created_at,
+    }
+
+
+@router.post("/batches/{bid}/reinspect", response_model=ReinspectionOut, status_code=201, summary="抽检员对已处置批次发起复检")
+def reinspect_batch(
+    bid: int,
+    body: ReinspectionCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_inspector),
+):
+    b = _get_batch_or_404(db, bid)
+    disposal = db.get(DisposalRecord, body.disposal_id)
+    if disposal is None or disposal.batch_id != bid:
+        raise HTTPException(status_code=400, detail=f"处置记录不存在或不属于该批次: disposal_id={body.disposal_id}")
+    if not disposal.team_confirmed:
+        raise HTTPException(status_code=400, detail="责任班组尚未确认处置，暂不能复检")
+    if b.status == BatchStatus.suspended:
+        raise HTTPException(status_code=400, detail="批次已暂停使用，需管理员恢复")
+    if b.status not in (BatchStatus.exception_hold, BatchStatus.pending_inspection, BatchStatus.pending_cleaning, BatchStatus.cleaning):
+        raise HTTPException(status_code=400, detail=f"当前状态 {b.status.value} 不允许复检")
+
+    r = Reinspection(
+        batch_id=bid,
+        disposal_id=body.disposal_id,
+        inspector_id=user.id,
+        result=body.result,
+        score=body.score,
+        note=body.note,
+        reinspected_at=body.reinspected_at or datetime.utcnow(),
+    )
+    db.add(r)
+
+    if body.result == ReinspectionResult.passed:
+        for a in b.anomalies:
+            if not a.resolved:
+                a.resolved = True
+                a.resolved_at = datetime.utcnow()
+        for al in b.alerts:
+            if al.status != AlertStatus.resolved:
+                al.status = AlertStatus.resolved
+                al.resolved_at = datetime.utcnow()
+                al.resolved_by_id = user.id
+                al.resolution_note = (al.resolution_note or "") + " 复检通过"
+        b.status = BatchStatus.pending_inspection
+    else:
+        b.status = BatchStatus.exception_hold
+
+    db.commit()
+    db.refresh(r)
+    return _reinspection_to_dict(r)
+
+
+@router.get("/batches/{bid}/reinspections", response_model=list[ReinspectionOut], summary="查看批次复检记录")
+def list_reinspections(bid: int, db: Session = Depends(get_db)):
+    _get_batch_or_404(db, bid)
+    rows = list(db.scalars(select(Reinspection).where(Reinspection.batch_id == bid).order_by(Reinspection.reinspected_at)))
+    return [_reinspection_to_dict(r) for r in rows]
 
 
 @router.get("/batches", response_model=BatchListOut, summary="抽检员批次列表")

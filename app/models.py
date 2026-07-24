@@ -55,6 +55,24 @@ class AnomalySeverity(str, enum.Enum):
     high = "high"
 
 
+class DisposalAction(str, enum.Enum):
+    rewash = "rewash"
+    redisinfect = "redisinfect"
+    scrap = "scrap"
+
+
+class AlertStatus(str, enum.Enum):
+    pending = "pending"
+    processing = "processing"
+    resolved = "resolved"
+
+
+class ReinspectionResult(str, enum.Enum):
+    pending = "pending"
+    passed = "passed"
+    failed = "failed"
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -172,6 +190,9 @@ class Batch(Base):
     kitchen_user = relationship("User", foreign_keys=[kitchen_user_id])
     inspector_user = relationship("User", foreign_keys=[inspector_user_id])
     anomalies = relationship("BatchAnomaly", back_populates="batch", cascade="all, delete-orphan")
+    disposals = relationship("DisposalRecord", back_populates="batch", cascade="all, delete-orphan", order_by="DisposalRecord.handled_at")
+    alerts = relationship("Alert", back_populates="batch", cascade="all, delete-orphan")
+    reinspections = relationship("Reinspection", back_populates="batch", cascade="all, delete-orphan", order_by="Reinspection.reinspected_at")
 
 
 class BatchAnomaly(Base):
@@ -187,3 +208,59 @@ class BatchAnomaly(Base):
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     batch = relationship("Batch", back_populates="anomalies")
+
+
+class DisposalRecord(Base):
+    __tablename__ = "disposals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), nullable=False, index=True)
+    action: Mapped[DisposalAction] = mapped_column(Enum(DisposalAction), nullable=False)
+    team_confirmed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    handler_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    handled_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    batch = relationship("Batch", back_populates="disposals")
+    handler = relationship("User", foreign_keys=[handler_id])
+    reinspections = relationship("Reinspection", back_populates="disposal", cascade="all, delete-orphan")
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), nullable=False, index=True)
+    anomaly_id: Mapped[Optional[int]] = mapped_column(ForeignKey("batch_anomalies.id"), nullable=True)
+    anomaly_type: Mapped[AnomalyType] = mapped_column(Enum(AnomalyType), nullable=False, index=True)
+    severity: Mapped[AnomalySeverity] = mapped_column(Enum(AnomalySeverity), default=AnomalySeverity.medium, nullable=False)
+    status: Mapped[AlertStatus] = mapped_column(Enum(AlertStatus), default=AlertStatus.pending, nullable=False, index=True)
+    assigned_team_id: Mapped[int] = mapped_column(ForeignKey("teams.id"), nullable=False, index=True)
+    message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    resolved_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
+    resolution_note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+    batch = relationship("Batch", back_populates="alerts")
+    team = relationship("Team")
+    resolved_by = relationship("User", foreign_keys=[resolved_by_id])
+
+
+class Reinspection(Base):
+    __tablename__ = "reinspections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), nullable=False, index=True)
+    disposal_id: Mapped[int] = mapped_column(ForeignKey("disposals.id"), nullable=False)
+    inspector_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    result: Mapped[ReinspectionResult] = mapped_column(Enum(ReinspectionResult), default=ReinspectionResult.pending, nullable=False)
+    score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    reinspected_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    batch = relationship("Batch", back_populates="reinspections")
+    disposal = relationship("DisposalRecord", back_populates="reinspections")
+    inspector = relationship("User", foreign_keys=[inspector_id])

@@ -5,7 +5,16 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .models import AnomalySeverity, AnomalyType, BatchStatus, BreakageRecheck, UserRole
+from .models import (
+    AlertStatus,
+    AnomalySeverity,
+    AnomalyType,
+    BatchStatus,
+    BreakageRecheck,
+    DisposalAction,
+    ReinspectionResult,
+    UserRole,
+)
 
 
 # ---------- Auth ----------
@@ -193,6 +202,61 @@ class AnomalyOut(BaseModel):
     resolved_at: Optional[datetime]
 
 
+class AnomalyOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    anomaly_type: AnomalyType
+    severity: AnomalySeverity
+    description: str
+    detected_at: datetime
+    resolved: bool
+    resolved_at: Optional[datetime]
+
+
+class DisposalOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    batch_id: int
+    action: DisposalAction
+    team_confirmed: bool
+    note: str
+    handler_id: int
+    handler_name: Optional[str] = None
+    handled_at: datetime
+    created_at: datetime
+
+
+class AlertOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    batch_id: int
+    batch_no: Optional[str] = None
+    anomaly_type: AnomalyType
+    severity: AnomalySeverity
+    status: AlertStatus
+    assigned_team_id: int
+    team_name: Optional[str] = None
+    message: str
+    created_at: datetime
+    resolved_at: Optional[datetime]
+    resolved_by_id: Optional[int]
+    resolution_note: str
+
+
+class ReinspectionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    batch_id: int
+    disposal_id: int
+    inspector_id: int
+    inspector_name: Optional[str] = None
+    result: ReinspectionResult
+    score: Optional[int]
+    note: str
+    reinspected_at: datetime
+    created_at: datetime
+
+
 class BatchOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -220,6 +284,11 @@ class BatchOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     anomalies: list[AnomalyOut] = []
+    disposals: list[DisposalOut] = []
+    alerts: list[AlertOut] = []
+    reinspections: list[ReinspectionOut] = []
+    latest_reinspection_result: Optional[ReinspectionResult] = None
+    disposal_count: int = 0
 
 
 class BatchListOut(BaseModel):
@@ -295,3 +364,64 @@ class DishTypeAnomalyItem(BaseModel):
 
 class DishTypeAnomalyOut(BaseModel):
     items: list[DishTypeAnomalyItem]
+
+
+# ---------- Disposal ----------
+
+class DisposalCreate(BaseModel):
+    action: DisposalAction = Field(..., description="处置动作: rewash=复洗, redisinfect=重新消毒, scrap=报废")
+    team_confirmed: bool = Field(False, description="责任班组是否已确认")
+    note: str = Field(..., min_length=1, max_length=2000, description="处置说明")
+    handled_at: Optional[datetime] = Field(None, description="处置时间(空则取当前)")
+
+
+class DisposalConfirm(BaseModel):
+    team_confirmed: bool = Field(True, description="班组确认")
+    note: Optional[str] = Field(None, max_length=2000, description="班组确认备注")
+
+
+# ---------- Alert ----------
+
+class AlertListOut(BaseModel):
+    total: int
+    items: list[AlertOut]
+
+
+class AlertResolve(BaseModel):
+    resolution_note: str = Field(..., min_length=1, max_length=2000, description="处理说明")
+    status: AlertStatus = Field(AlertStatus.resolved, description="处理状态")
+
+
+# ---------- Reinspection ----------
+
+class ReinspectionCreate(BaseModel):
+    disposal_id: int = Field(..., ge=1, description="对应处置记录ID")
+    result: ReinspectionResult = Field(..., description="复检结果: passed=通过, failed=不通过")
+    score: Optional[int] = Field(None, ge=0, le=100, description="复检洁净度评分")
+    note: str = Field("", max_length=2000, description="复检说明")
+    reinspected_at: Optional[datetime] = None
+
+
+# ---------- Extended Stats ----------
+
+class DisposalStatItem(BaseModel):
+    action: DisposalAction
+    count: int
+
+
+class TeamAlertStatItem(BaseModel):
+    team_id: int
+    team_name: str
+    pending: int
+    processing: int
+    resolved: int
+    total: int
+
+
+class ExtendedStatsOut(BaseModel):
+    disposal_stats: list[DisposalStatItem]
+    team_alert_stats: list[TeamAlertStatItem]
+    reinspection_pass_rate: float
+    total_disposals: int
+    total_reinspections: int
+    total_alerts: int
