@@ -90,3 +90,43 @@ CONCENTRATED_ANOMALY_WINDOW_HOURS = 24
 # Hours a crew is allowed before handling of an exception_hold batch is
 # considered overtime.
 DEFAULT_CREW_TIMEOUT_HOURS = 12
+
+# --- Disposition actions 处置动作 ---
+DISPOSITION_REWASH = "rewash"                # 复洗
+DISPOSITION_REDISINFECT = "redisinfect"      # 重新消毒
+DISPOSITION_SCRAP = "scrap"                  # 报废
+DISPOSITION_CREW_CONFIRM = "crew_confirm"    # 责任班组确认
+
+DISPOSITION_LABELS = {
+    DISPOSITION_REWASH: "复洗",
+    DISPOSITION_REDISINFECT: "重新消毒",
+    DISPOSITION_SCRAP: "报废",
+    DISPOSITION_CREW_CONFIRM: "责任班组确认",
+}
+ALL_DISPOSITION_ACTIONS = tuple(DISPOSITION_LABELS.keys())
+
+# --- Recheck (复检) result ---
+RECHECK_PASS = "pass"   # 复检通过
+RECHECK_FAIL = "fail"   # 复检不通过
+RECHECK_LABELS = {
+    RECHECK_PASS: "复检通过",
+    RECHECK_FAIL: "复检不通过",
+}
+ALL_RECHECK_RESULTS = tuple(RECHECK_LABELS.keys())
+
+# --- Alert 提醒 ---
+ALERT_OPEN = "open"           # 待处理
+ALERT_RESOLVED = "resolved"   # 已处理
+ALERT_LABELS = {
+    ALERT_OPEN: "待处理",
+    ALERT_RESOLVED: "已处理",
+}
+ALL_ALERT_STATUSES = tuple(ALERT_LABELS.keys())
+
+# Problem types that trigger a pending alert automatically.
+ALERTABLE_PROBLEMS = (
+    PROBLEM_INSUFFICIENT_DISINFECTION,
+    PROBLEM_HIGH_BREAKAGE,
+    PROBLEM_MISSING_INSPECTION,
+    PROBLEM_CREW_TIMEOUT,
+)

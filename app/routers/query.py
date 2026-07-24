@@ -9,7 +9,17 @@ from sqlalchemy.orm import Session
 from app import config
 from app.database import get_db
 from app.deps import get_current_user, require_admin
-from app.models import Batch, BatchProblem, Crew, PlateType, User, WashLine
+from app.models import (
+    Alert,
+    Batch,
+    BatchDisposition,
+    BatchProblem,
+    BatchRecheck,
+    Crew,
+    PlateType,
+    User,
+    WashLine,
+)
 from app.schemas import BatchOut, MessageOut
 from app.serializers import serialize_batch
 from app.services.status_engine import refresh_batch
@@ -269,10 +279,59 @@ def summary(
         problem_counts[p]["count"] = cnt
 
     total = db.scalar(_scope_crew(select(func.count(Batch.id)), current)) or 0
+
+    # 处置动作分布
+    disp_rows = db.execute(
+        _scope_crew(
+            select(BatchDisposition.action, func.count(BatchDisposition.id))
+            .join(Batch, BatchDisposition.batch_id == Batch.id),
+            current,
+        ).group_by(BatchDisposition.action)
+    ).all()
+    disposition_counts = {
+        a: {"count": 0, "label": config.DISPOSITION_LABELS.get(a)}
+        for a in config.ALL_DISPOSITION_ACTIONS
+    }
+    for a, cnt in disp_rows:
+        disposition_counts.setdefault(a, {"count": 0, "label": config.DISPOSITION_LABELS.get(a)})
+        disposition_counts[a]["count"] = cnt
+
+    # 复检结果分布
+    rc_rows = db.execute(
+        _scope_crew(
+            select(BatchRecheck.result, func.count(BatchRecheck.id))
+            .join(Batch, BatchRecheck.batch_id == Batch.id),
+            current,
+        ).group_by(BatchRecheck.result)
+    ).all()
+    recheck_counts = {
+        r: {"count": 0, "label": config.RECHECK_LABELS.get(r)}
+        for r in config.ALL_RECHECK_RESULTS
+    }
+    for r, cnt in rc_rows:
+        recheck_counts.setdefault(r, {"count": 0, "label": config.RECHECK_LABELS.get(r)})
+        recheck_counts[r]["count"] = cnt
+
+    # 提醒状态分布 (后厨仅本班组)
+    alert_stmt = select(Alert.status, func.count(Alert.id))
+    if current.role == config.ROLE_KITCHEN:
+        alert_stmt = alert_stmt.where(Alert.crew_id == (current.crew_id or -1))
+    alert_rows = db.execute(alert_stmt.group_by(Alert.status)).all()
+    alert_counts = {
+        s: {"count": 0, "label": config.ALERT_LABELS.get(s)}
+        for s in config.ALL_ALERT_STATUSES
+    }
+    for s, cnt in alert_rows:
+        alert_counts.setdefault(s, {"count": 0, "label": config.ALERT_LABELS.get(s)})
+        alert_counts[s]["count"] = cnt
+
     return {
         "total_batches": total,
         "status_counts": status_counts,
         "problem_counts": problem_counts,
+        "disposition_counts": disposition_counts,
+        "recheck_counts": recheck_counts,
+        "alert_counts": alert_counts,
     }
 
 

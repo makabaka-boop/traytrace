@@ -8,6 +8,8 @@ from app.config import (
     ALL_PROBLEM_TYPES,
     ALL_ROLES,
     ALL_STATUSES,
+    ALL_DISPOSITION_ACTIONS,
+    ALL_RECHECK_RESULTS,
     CLEANLINESS_FAIL,
     CLEANLINESS_PASS,
 )
@@ -248,6 +250,79 @@ class ProblemOut(BaseModel):
     detected_at: datetime
 
 
+# ---------------------------------------------------------------------------
+# Disposition 处置留痕
+# ---------------------------------------------------------------------------
+class DispositionCreate(BaseModel):
+    action: str = Field(description="复洗 rewash / 重新消毒 redisinfect / 报废 scrap / 责任班组确认 crew_confirm")
+    note: Optional[str] = Field(default=None, description="处置说明")
+
+    @field_validator("action")
+    @classmethod
+    def _action_valid(cls, v: str) -> str:
+        if v not in ALL_DISPOSITION_ACTIONS:
+            raise ValueError(f"action 必须是 {ALL_DISPOSITION_ACTIONS} 之一")
+        return v
+
+
+class DispositionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    batch_id: int
+    action: str
+    action_label: Optional[str] = None
+    note: Optional[str]
+    handled_by: int
+    handled_by_name: Optional[str]
+    handled_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Recheck 复检
+# ---------------------------------------------------------------------------
+class RecheckCreate(BaseModel):
+    result: str = Field(description="复检结果 pass/fail")
+    quantity: Optional[int] = Field(default=None, ge=0, description="复检数量")
+    note: Optional[str] = Field(default=None, description="复检说明")
+
+    @field_validator("result")
+    @classmethod
+    def _result_valid(cls, v: str) -> str:
+        if v not in ALL_RECHECK_RESULTS:
+            raise ValueError(f"result 必须是 {ALL_RECHECK_RESULTS} 之一")
+        return v
+
+
+class RecheckOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    batch_id: int
+    result: str
+    result_label: Optional[str] = None
+    quantity: Optional[int]
+    note: Optional[str]
+    checked_by: int
+    checked_by_name: Optional[str]
+    checked_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Alert 提醒
+# ---------------------------------------------------------------------------
+class AlertOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    batch_id: int
+    crew_id: int
+    problem_type: str
+    problem_label: Optional[str] = None
+    message: Optional[str]
+    status: str
+    status_label: Optional[str] = None
+    created_at: datetime
+    resolved_at: Optional[datetime]
+
+
 class BatchOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -274,6 +349,8 @@ class BatchOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     problems: list[ProblemOut] = []
+    dispositions: list[DispositionOut] = []
+    rechecks: list[RecheckOut] = []
 
 
 class MessageOut(BaseModel):

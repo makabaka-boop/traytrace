@@ -149,6 +149,17 @@ class Batch(Base):
     problems: Mapped[list["BatchProblem"]] = relationship(
         back_populates="batch", cascade="all, delete-orphan"
     )
+    dispositions: Mapped[list["BatchDisposition"]] = relationship(
+        back_populates="batch", cascade="all, delete-orphan",
+        order_by="BatchDisposition.id",
+    )
+    rechecks: Mapped[list["BatchRecheck"]] = relationship(
+        back_populates="batch", cascade="all, delete-orphan",
+        order_by="BatchRecheck.id",
+    )
+    alerts: Mapped[list["Alert"]] = relationship(
+        back_populates="batch", cascade="all, delete-orphan",
+    )
 
 
 class BatchProblem(Base):
@@ -166,3 +177,64 @@ class BatchProblem(Base):
     detected_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     batch: Mapped["Batch"] = relationship(back_populates="problems")
+
+
+class BatchDisposition(Base):
+    """异常留置批次的后续处置动作留痕."""
+
+    __tablename__ = "batch_dispositions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("batches.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # rewash / redisinfect / scrap / crew_confirm
+    action: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # 处置说明
+    handled_by: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)  # 处置人
+    handled_by_name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    handled_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())  # 处置时间
+
+    batch: Mapped["Batch"] = relationship(back_populates="dispositions")
+
+
+class BatchRecheck(Base):
+    """抽检员对已处置批次发起的复检记录."""
+
+    __tablename__ = "batch_rechecks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("batches.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    result: Mapped[str] = mapped_column(String(16), nullable=False)  # pass/fail
+    quantity: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    checked_by: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    checked_by_name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    batch: Mapped["Batch"] = relationship(back_populates="rechecks")
+
+
+class Alert(Base):
+    """待处理提醒: 由异常自动生成, 处置/放行后自动关闭.
+
+    同一批次同一问题类型至多保留一条未关闭(open)提醒, 该约束由
+    status_engine.sync_alerts 在代码层保证 (已关闭记录允许多条留档).
+    """
+
+    __tablename__ = "alerts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("batches.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    crew_id: Mapped[int] = mapped_column(ForeignKey("crews.id"), nullable=False, index=True)
+    problem_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="open", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    batch: Mapped["Batch"] = relationship(back_populates="alerts")

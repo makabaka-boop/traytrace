@@ -6,8 +6,8 @@ from sqlalchemy.orm import Session
 from app import config
 from app.database import get_db
 from app.deps import require_inspector
-from app.models import Batch, User
-from app.schemas import BatchInspect, BatchOut
+from app.models import Batch, BatchRecheck, User
+from app.schemas import BatchInspect, BatchOut, RecheckCreate
 from app.serializers import serialize_batch
 from app.services.status_engine import _now, get_active_rule, has_severe_problem, refresh_batch
 
@@ -95,6 +95,105 @@ def inspect_batch(
     else:
         batch.released = False
 
+    db.flush()
+    refresh_batch(db, batch)
+    db.commit()
+    db.refresh(batch)
+    return serialize_batch(batch)
+
+
+@router.get("/rechecks/pending", response_model=list[BatchOut], summary="待复检清单(已处置的异常留置批次)")
+def recheck_pending(
+    current: User = Depends(require_inspector),
+    db: Session = Depends(get_db),
+):
+    """已记录处置动作、仍处于异常留置、尚未复检通过的批次."""
+    batches = db.scalars(
+        select(Batch).where(
+            Batch.status == config.STATUS_EXCEPTION_HOLD,
+        ).order_by(Batch.updated_at)
+    ).all()
+    result = []
+    for b in batches:
+        if not b.dispositions:
+            continue
+        latest_recheck = b.rechecks[-1] if b.rechecks else None
+        if latest_recheck is not None and latest_recheck.result == config.RECHECK_PASS:
+            continue
+        result.append(serialize_batch(b))
+    return result
+
+
+@router.post("/batches/{batch_id}/recheck", response_model=BatchOut, summary="对已处置批次发起复检")
+def recheck_batch(
+    batch_id: int,
+    payload: RecheckCreate,
+    current: User = Depends(require_inspector),
+    db: Session = Depends(get_db),
+):
+    batch = db.get(Batch, batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if batch.status == config.STATUS_SUSPENDED:
+        raise HTTPException(status_code=409, detail="批次已暂停使用(报废), 无法复检")
+    if batch.released is True:
+        raise HTTPException(status_code=409, detail="批次已放行, 无需复检")
+    # 复检必须针对已处置的批次
+    if not batch.dispositions:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该批次尚无处置记录, 不能发起复检",
+        )
+
+    rc = BatchRecheck(
+        batch_id=batch.id,
+        result=payload.result,
+        quantity=payload.quantity,
+        note=payload.note,
+        checked_by=current.id,
+        checked_by_name=current.full_name or current.username,
+        checked_at=_now(),
+    )
+    db.add(rc)
+    db.flush()
+    # 复检通过会在 detect_problems 中清除原异常, 状态随之刷新
+    refresh_batch(db, batch)
+    db.commit()
+    db.refresh(batch)
+    return serialize_batch(batch)
+
+
+@router.post("/batches/{batch_id}/re-release", response_model=BatchOut, summary="复检通过后重新放行")
+def re_release_batch(
+    batch_id: int,
+    current: User = Depends(require_inspector),
+    db: Session = Depends(get_db),
+):
+    batch = db.get(Batch, batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if batch.status == config.STATUS_SUSPENDED:
+        raise HTTPException(status_code=409, detail="批次已暂停使用(报废), 不可放行")
+    if batch.released is True:
+        raise HTTPException(status_code=409, detail="批次已放行")
+
+    # 必须存在处置记录且最近一次复检通过
+    if not batch.dispositions:
+        raise HTTPException(status_code=409, detail="该批次尚无处置记录, 不可重新放行")
+    latest_recheck = batch.rechecks[-1] if batch.rechecks else None
+    if latest_recheck is None or latest_recheck.result != config.RECHECK_PASS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="复检未通过, 不允许重新放行",
+        )
+
+    # 复检通过后应无残留严重异常
+    refresh_batch(db, batch)
+    if has_severe_problem(batch):
+        db.rollback()
+        raise HTTPException(status_code=409, detail="批次仍存在严重异常, 不可放行")
+
+    batch.released = True
     db.flush()
     refresh_batch(db, batch)
     db.commit()

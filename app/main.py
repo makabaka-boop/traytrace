@@ -4,7 +4,7 @@ from fastapi.responses import RedirectResponse
 
 from app import config
 from app.database import init_db
-from app.routers import admin, auth, inspector, kitchen, query
+from app.routers import admin, alerts, auth, dispositions, inspector, kitchen, query
 from app.seed import seed_defaults
 
 app = FastAPI(
@@ -19,6 +19,8 @@ app.include_router(auth.router)
 app.include_router(admin.router)
 app.include_router(kitchen.router)
 app.include_router(inspector.router)
+app.include_router(dispositions.router)
+app.include_router(alerts.router)
 app.include_router(query.router)
 
 

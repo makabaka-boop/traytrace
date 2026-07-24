@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import config
-from app.models import Batch, BatchProblem, BatchRule
+from app.models import Alert, Batch, BatchProblem, BatchRule
 
 
 def _now() -> datetime:
@@ -58,6 +58,13 @@ def detect_problems(db: Session, batch: Batch) -> list[dict]:
     """Return a list of detected problem dicts for the batch (not persisted)."""
     problems: list[dict] = []
     th = _resolve_thresholds(db, batch)
+
+    # A passing latest recheck means the batch has been disposed of and
+    # re-verified as good; it supersedes the original data-derived anomalies.
+    if batch.rechecks:
+        latest = batch.rechecks[-1]
+        if latest.result == config.RECHECK_PASS:
+            return problems
 
     # 1) 消毒时长不足
     if batch.wash_start_time and batch.disinfection_complete_time:
@@ -211,5 +218,52 @@ def refresh_batch(db: Session, batch: Batch) -> Batch:
     """Recompute problems + status for a batch and flush."""
     recompute_problems(db, batch)
     recompute_status(db, batch)
+    sync_alerts(db, batch)
     db.flush()
     return batch
+
+
+def sync_alerts(db: Session, batch: Batch) -> None:
+    """Reconcile pending alerts with the batch's current problems.
+
+    - For each alertable problem currently present, ensure an open alert exists.
+    - Any open alert whose problem is no longer present (resolved via disposition
+      /re-inspection) or whose batch has been released/scrapped is closed.
+    """
+    current_open = db.scalars(
+        select(Alert).where(
+            Alert.batch_id == batch.id, Alert.status == config.ALERT_OPEN
+        )
+    ).all()
+    open_by_type = {a.problem_type: a for a in current_open}
+
+    # released batches should carry no pending alerts.
+    if batch.released is True:
+        active_problem_types: set[str] = set()
+    else:
+        active_problem_types = {
+            p.problem_type
+            for p in batch.problems
+            if p.problem_type in config.ALERTABLE_PROBLEMS
+        }
+
+    # open new alerts
+    for ptype in active_problem_types:
+        if ptype not in open_by_type:
+            problem = next((p for p in batch.problems if p.problem_type == ptype), None)
+            db.add(Alert(
+                batch_id=batch.id,
+                crew_id=batch.crew_id,
+                problem_type=ptype,
+                message=(problem.detail if problem else config.PROBLEM_LABELS.get(ptype)),
+                status=config.ALERT_OPEN,
+                created_at=_now(),
+            ))
+
+    # resolve alerts no longer applicable
+    for ptype, alert in open_by_type.items():
+        if ptype not in active_problem_types:
+            alert.status = config.ALERT_RESOLVED
+            alert.resolved_at = _now()
+
+    db.flush()
